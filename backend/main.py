@@ -49,6 +49,13 @@ CSRF_COOKIE_NAME = "skillsphere_csrf"
 COOKIE_PATH = "/"
 DEFAULT_SECRET = "local-development-only-change-before-deploying"
 
+SEEDED_DEMO_EMAILS = frozenset({
+    "candidate@skillsphere.dev",
+    "recruiter@skillsphere.dev",
+    "admin@skillsphere.dev",
+})
+DEMO_PASSWORD_DEV_DEFAULT = "Demo123!"
+
 TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL", "").strip()
 TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
 
@@ -515,6 +522,8 @@ def get_current_user(authorization: str | None = None, token: str | None = None)
     with connect() as db:
         row = db.execute("SELECT * FROM users WHERE id = ?", (payload.get("sub"),)).fetchone()
     if not row or not row["active"]:
+        raise HTTPException(status_code=401, detail="Account no longer exists")
+    if current_is_production() and row["email"].lower() in SEEDED_DEMO_EMAILS:
         raise HTTPException(status_code=401, detail="Account no longer exists")
     return public_user(row)
 
@@ -1157,14 +1166,9 @@ def initialize_database() -> None:
                 ],
             )
         if current_is_production():
-            demo_emails = (
-                "candidate@skillsphere.dev",
-                "recruiter@skillsphere.dev",
-                "admin@skillsphere.dev",
-            )
             db.execute(
                 "UPDATE users SET active = 0 WHERE email IN (?, ?, ?)",
-                demo_emails,
+                tuple(SEEDED_DEMO_EMAILS),
             )
             db.execute(
                 "UPDATE jobs SET status = 'Closed' WHERE recruiter_id IN "
@@ -1173,24 +1177,25 @@ def initialize_database() -> None:
             )
             admin_email = os.environ.get("SKILLSPHERE_ADMIN_EMAIL", "").strip().lower()
             admin_password = os.environ.get("SKILLSPHERE_ADMIN_PASSWORD")
-            admin = db.execute("SELECT id FROM users WHERE email = ?", (admin_email,)).fetchone()
-            if admin:
-                db.execute(
-                    "UPDATE users SET role = 'admin', active = 1, password_hash = ? WHERE id = ?",
-                    (password_hash(admin_password), admin["id"]),
-                )
-            else:
-                db.execute(
-                    "INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?, ?, ?, 'admin', ?)",
-                    ("SkillSphere Admin", admin_email, password_hash(admin_password), now()),
-                )
+            if admin_email and admin_password:
+                admin = db.execute("SELECT id FROM users WHERE email = ?", (admin_email,)).fetchone()
+                if admin:
+                    db.execute(
+                        "UPDATE users SET role = 'admin', active = 1, password_hash = ? WHERE id = ?",
+                        (password_hash(admin_password), admin["id"]),
+                    )
+                else:
+                    db.execute(
+                        "INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?, ?, ?, 'admin', ?)",
+                        ("SkillSphere Admin", admin_email, password_hash(admin_password), now()),
+                    )
             return
         if db.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
             return
         users = [
-            ("Alex Morgan", "candidate@skillsphere.dev", password_hash("Demo123!"), "candidate", '{"location":"Brooklyn, NY"}', now()),
-            ("Jamie Rivera", "recruiter@skillsphere.dev", password_hash("Demo123!"), "recruiter", '{"company":"Northstar"}', now()),
-            ("Avery Chen", "admin@skillsphere.dev", password_hash("Demo123!"), "admin", "{}", now()),
+            ("Alex Morgan", "candidate@skillsphere.dev", password_hash(DEMO_PASSWORD_DEV_DEFAULT), "candidate", '{"location":"Brooklyn, NY"}', now()),
+            ("Jamie Rivera", "recruiter@skillsphere.dev", password_hash(DEMO_PASSWORD_DEV_DEFAULT), "recruiter", '{"company":"Northstar"}', now()),
+            ("Avery Chen", "admin@skillsphere.dev", password_hash(DEMO_PASSWORD_DEV_DEFAULT), "admin", "{}", now()),
         ]
         db.executemany(
             "INSERT INTO users (name, email, password_hash, role, profile_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -2539,6 +2544,15 @@ def csrf() -> dict[str, str]:
     return response
 
 
+@app.get("/api/config")
+def app_config() -> dict[str, Any]:
+    is_prod = current_is_production()
+    return {
+        "environment": "production" if is_prod else "development",
+        "demo_accounts_enabled": not is_prod,
+    }
+
+
 @app.post("/api/auth/session")
 def auth_session(body: AuthSessionBody) -> dict[str, Any]:
     payload = decode_token(body.access_token)
@@ -2555,6 +2569,8 @@ def register(request: Request, body: RegisterBody) -> dict[str, Any]:
     role = body.role.lower()
     if role not in {"candidate", "recruiter"}:
         raise HTTPException(status_code=422, detail="Choose a job seeker or recruiter account")
+    if current_is_production() and body.email.lower() in SEEDED_DEMO_EMAILS:
+        raise HTTPException(status_code=422, detail="This email address cannot be registered")
     enforce_rate_limit(
         "register-ip",
         client_ip(request),
@@ -2597,6 +2613,10 @@ def login(request: Request, body: LoginBody) -> dict[str, Any]:
         limit=8 if current_is_production() else 200,
         window_seconds=900 if current_is_production() else 60,
     )
+    # In production, permanently reject seeded demo accounts even if they remain in the database
+    if current_is_production() and email in SEEDED_DEMO_EMAILS:
+        raise HTTPException(status_code=401, detail="Email or password is incorrect")
+
     with connect() as db:
         row = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
     if not row or not row["active"] or not check_password(body.password, row["password_hash"]):

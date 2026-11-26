@@ -1,12 +1,12 @@
 const app = document.querySelector("#app");
 const API = "/api";
 const STATUSES = ["Applied", "Under Review", "Shortlisted", "Assessment Sent", "Assessment Started", "Assessment Completed", "Round 1 Passed", "Round 1 Failed", "Interview", "Accepted", "Rejected"];
-const demoPassword = "Demo123!";
 
 const state = {
   token: "",
   theme: window.SkillSphereTheme.get(),
   user: null,
+  config: null,
   page: "Dashboard",
   jobs: [],
   applications: [],
@@ -179,7 +179,7 @@ function renderAuth(register = false) {
           <button class="btn btn-primary auth-submit" type="submit" ${state.busy ? "disabled" : ""}>${state.busy ? "Please wait…" : register ? "Create account →" : "Sign in →"}</button>
         </form>
         <div class="auth-switch">${register ? "Already have an account?" : "New to SkillSphere?"} <button type="button" data-action="toggle-auth">${register ? "Sign in" : "Create an account"}</button></div>
-        ${register ? "" : `<div class="demo-logins"><span>Explore a demo workspace · password: ${demoPassword}</span><div class="demo-buttons"><button data-demo="candidate@skillsphere.dev">Job seeker</button><button data-demo="recruiter@skillsphere.dev">Recruiter</button><button data-demo="admin@skillsphere.dev">Admin</button></div></div>`}
+        ${!register && state.config?.demo_accounts_enabled ? `<div class="demo-logins"><span>Development demo accounts (local dev only)</span><div class="demo-buttons"><button type="button" data-demo="candidate@skillsphere.dev">Job seeker</button><button type="button" data-demo="recruiter@skillsphere.dev">Recruiter</button><button type="button" data-demo="admin@skillsphere.dev">Admin</button></div></div>` : ""}
       </section>
     </main>`;
   app.dataset.register = String(register);
@@ -1310,9 +1310,12 @@ app.addEventListener("click", async event => {
     return;
   }
   if (target.dataset.demo) {
-    document.querySelector("#auth-email").value = target.dataset.demo;
-    document.querySelector("#auth-password").value = demoPassword;
-    document.querySelector("#auth-password").focus();
+    if (state.config?.demo_accounts_enabled) {
+      document.querySelector("#auth-email").value = target.dataset.demo;
+      const pwd = document.querySelector("#auth-password");
+      pwd.value = "";
+      pwd.focus();
+    }
     return;
   }
   if (target.dataset.page) {
@@ -1629,6 +1632,7 @@ app.addEventListener("keydown", event => {
 
 async function start() {
   try {
+    state.config = await api("/config").catch(() => ({ environment: "production", demo_accounts_enabled: false }));
     const result = await api("/me");
     state.user = result;
     await loadWorkspace();

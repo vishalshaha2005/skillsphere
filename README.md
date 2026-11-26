@@ -45,9 +45,13 @@ For the architecture, source-file map, dependency/tool roles, workflows, and imp
 
 ### Demo accounts
 
-These seeded accounts are for local development only. Production startup disables them; configure a separate admin account with `SKILLSPHERE_ADMIN_EMAIL` and `SKILLSPHERE_ADMIN_PASSWORD`.
+> [!IMPORTANT]
+> Seeded demo accounts and demo shortcuts are **strictly for local development only**.
+> - In production (`SKILLSPHERE_ENV=production`), the backend strictly rejects all logins and token authorizations for seeded demo accounts (`candidate@skillsphere.dev`, `recruiter@skillsphere.dev`, and `admin@skillsphere.dev`), deactivates any existing demo records in the database, and closes their seeded demo jobs.
+> - The frontend never contains hard-coded demo passwords. Demo login shortcuts are dynamically hidden in production and only surfaced in local development environments where `demo_accounts_enabled` is explicitly reported by `/api/config`.
+> - Production administration is managed exclusively through a dedicated administrator account configured via the server environment variables `SKILLSPHERE_ADMIN_EMAIL` and `SKILLSPHERE_ADMIN_PASSWORD`.
 
-| Workspace | Email | Password |
+| Workspace | Email | Password (Local Dev Only) |
 |---|---|---|
 | Job seeker | candidate@skillsphere.dev | Demo123! |
 | Recruiter | recruiter@skillsphere.dev | Demo123! |

@@ -2158,6 +2158,72 @@ Answer: B
             self.assertEqual(res_unknown.status_code, 503)
             self.assertIn("SkillSphere AI help is running in offline guide mode", res_unknown.json()["detail"])
 
+    def test_production_rejects_seeded_demo_accounts_and_permits_real_admin(self):
+        # In production mode:
+        # 1. /api/config returns demo_accounts_enabled: False
+        # 2. Seeded demo candidate, recruiter, and demo admin logins fail with 401
+        # 3. Even if demo accounts exist active in the database, backend rejects them
+        # 4. Configured production admin can log in successfully
+        prod_env = {
+            "SKILLSPHERE_ENV": "production",
+            "SKILLSPHERE_SECRET_KEY": "a" * 32,
+            "SKILLSPHERE_ADMIN_EMAIL": "real-admin@company.com",
+            "SKILLSPHERE_ADMIN_PASSWORD": "ProductionAdminPassword123!",
+        }
+        with patch.dict("os.environ", prod_env):
+            # Startup initialization in production deactivates demo accounts and bootstraps the real admin
+            main.initialize_database()
+
+            # Config endpoint shows demo accounts are disabled
+            config_res = self.client.get("/api/config")
+            self.assertEqual(config_res.status_code, 200)
+            self.assertEqual(config_res.json()["environment"], "production")
+            self.assertFalse(config_res.json()["demo_accounts_enabled"])
+
+            # Verify all seeded demo logins fail in production
+            for demo_email in ["candidate@skillsphere.dev", "recruiter@skillsphere.dev", "admin@skillsphere.dev"]:
+                res = self.client.post("/api/auth/login", json={"email": demo_email, "password": "Demo123!"})
+                self.assertEqual(res.status_code, 401, f"Expected {demo_email} login to fail in production")
+
+            # Even if an attacker re-activates a demo user row in SQLite, login must still be rejected
+            with main.connect() as db:
+                db.execute("UPDATE users SET active = 1 WHERE email = 'candidate@skillsphere.dev'")
+            tampered_res = self.client.post(
+                "/api/auth/login",
+                json={"email": "candidate@skillsphere.dev", "password": "Demo123!"},
+            )
+            self.assertEqual(tampered_res.status_code, 401)
+
+            # Registration of seeded demo emails must be rejected
+            reg_res = self.client.post(
+                "/api/auth/register",
+                json={
+                    "name": "Alex Fake",
+                    "email": "candidate@skillsphere.dev",
+                    "password": "Password123!",
+                    "role": "candidate",
+                },
+            )
+            self.assertIn(reg_res.status_code, [409, 422])
+
+            # The real production admin can sign in
+            admin_login = self.client.post(
+                "/api/auth/login",
+                json={
+                    "email": "real-admin@company.com",
+                    "password": "ProductionAdminPassword123!",
+                },
+            )
+            self.assertEqual(admin_login.status_code, 200, admin_login.text)
+            self.assertEqual(admin_login.json()["user"]["role"], "admin")
+            self.assertEqual(admin_login.json()["user"]["email"], "real-admin@company.com")
+
+            # Admin can access protected admin endpoints
+            admin_token = admin_login.json()["access_token"]
+            me_res = self.client.get("/api/me", headers={"Authorization": f"Bearer {admin_token}"})
+            self.assertEqual(me_res.status_code, 200)
+            self.assertEqual(me_res.json()["role"], "admin")
+
 
 if __name__ == "__main__":
     unittest.main()
