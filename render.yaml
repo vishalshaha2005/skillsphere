@@ -8,8 +8,16 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      - key: SKILLSPHERE_ENV
+        value: production
       - key: SKILLSPHERE_SECRET_KEY
         generateValue: true
+      - key: SKILLSPHERE_PUBLIC_BASE_URL
+        value: https://skillsphere-gigz.onrender.com
+      - key: SKILLSPHERE_ADMIN_EMAIL
+        sync: false
+      - key: SKILLSPHERE_ADMIN_PASSWORD
+        sync: false
       - key: SKILLSPHERE_PROCTORING_REQUIRED
         value: "true"
       - key: SKILLSPHERE_RECORDING_REQUIRED

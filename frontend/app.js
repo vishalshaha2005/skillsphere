@@ -353,7 +353,7 @@ function profilePage() {
       </section>
       <aside class="card"><div class="card-heading"><div><h2>Your resume</h2><p>PDF or image, up to 10 MB</p></div></div>
         <form id="resume-form" class="resume-panel">
-          <label class="upload-drop" for="resume-file"><span class="upload-mark">${iconSvg("upload")}</span><strong>${resume ? esc(resume.filename) : "Upload your resume"}</strong><p>${resume ? `Last updated ${dateLabel(resume.uploaded_at)}` : "PDF, JPG, JPEG, or PNG · Max 10 MB"}</p><span class="btn btn-quiet btn-small">Choose a file</span><input id="resume-file" name="file" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" hidden /></label>
+          <label class="upload-drop" for="resume-file"><span class="upload-mark">${iconSvg("upload")}</span><strong>${resume ? esc(resume.filename) : "Upload your resume"}</strong><p>${resume ? `Last updated ${dateLabel(resume.uploaded_at)}` : "PDF, DOCX, JPG, JPEG, or PNG · Max 10 MB"}</p><span class="btn btn-quiet btn-small">Choose a file</span><input id="resume-file" name="file" type="file" accept=".pdf,.docx,.jpg,.jpeg,.png,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/jpeg,image/png" hidden /></label>
         </form>
         ${resume ? `<div style="margin-top:16px"><span class="badge ${resume.processing_status === "completed" ? "badge-green" : "badge-amber"}">${esc(resume.processing_status)}</span>${resume.processing_error ? `<p style="margin:9px 0 0;color:#a33d40;font-size:10px">${esc(resume.processing_error)}</p>` : ""}</div>
         <button class="btn btn-quiet btn-small" style="margin-top:12px" data-action="download-own-resume">Download resume</button>
@@ -1219,7 +1219,11 @@ app.addEventListener("submit", async event => {
 });
 
 app.addEventListener("change", async event => {
-  if (event.target.id === "resume-file") await uploadResume(event.target.files[0]);
+  if (event.target.id === "resume-file") {
+    const file = event.target.files[0];
+    event.target.value = "";
+    await uploadResume(file);
+  }
   if (event.target.id === "analytics-range") {
     state.analyticsRange = event.target.value;
     if (state.analyticsRange === "custom") renderWorkspace();

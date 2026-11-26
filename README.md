@@ -20,7 +20,7 @@ SkillSphere is a responsive career and job portal inspired by the supplied scree
 
 5. Open <http://127.0.0.1:8000>.
 
-The API is documented at <http://127.0.0.1:8000/docs>. SQLite data and private resume uploads are stored in `data/`. Set `SKILLSPHERE_DATA_DIR` to move them. Seeded demo accounts and a local-only signing key are enabled in development mode; set `SKILLSPHERE_ENV=production`, a long, unique `SKILLSPHERE_SECRET_KEY`, `SKILLSPHERE_ADMIN_EMAIL`, and `SKILLSPHERE_ADMIN_PASSWORD` before deploying.
+The API is documented at <http://127.0.0.1:8000/docs>. SQLite data and private question-bank imports are stored in `data/`; resume files are stored in the database with their metadata. Set `SKILLSPHERE_DATA_DIR` to move local application data. Seeded demo accounts and a local-only signing key are enabled in development mode; set `SKILLSPHERE_ENV=production`, a long, unique `SKILLSPHERE_SECRET_KEY`, `SKILLSPHERE_ADMIN_EMAIL`, and `SKILLSPHERE_ADMIN_PASSWORD` before deploying. Production disables the seeded demo accounts. This Render Blueprint uses the free plan, so set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`; the service refuses to start in production without durable database storage.
 
 ### Production security checklist
 
@@ -35,13 +35,17 @@ Required environment variables for public deployment:
 - `SKILLSPHERE_SMTP_HOST`, `SKILLSPHERE_SMTP_PORT`, `SKILLSPHERE_SMTP_USERNAME`, `SKILLSPHERE_SMTP_PASSWORD`, and `SKILLSPHERE_SMTP_FROM` — outbound email configuration.
 - `SKILLSPHERE_DATA_DIR` — writable private storage location for SQLite and uploaded files.
 - `SKILLSPHERE_JUDGE0_URL` and optional `SKILLSPHERE_JUDGE0_TOKEN` — interview code runner configuration.
+- `OPENAI_API_KEY` — optional server-side API key for the SkillSphere help chatbot. Add it as a secret in the server environment; never put it in frontend code or commit it. If unconfigured, the chatbot operates in offline guide mode answering portal feature questions and suggested prompts.
+- `OPENAI_MODEL` — optional OpenAI model name for the chatbot (defaults to `gpt-4o-mini`).
 - `SKILLSPHERE_RATE_LIMIT_*` values may be overridden if scaling beyond the default in-memory limiters; production deployments should use Redis or another shared rate-limit store for multi-instance deployments.
 
-Do not set `SKILLSPHERE_SECRET_KEY` to the development default or any shared demo value. Keep `SKILLSPHERE_ENV` out of `development` in production, and do not seed demo accounts in production mode.
+Do not set `SKILLSPHERE_SECRET_KEY` to the development default or any shared demo value. Production startup now fails when the signing secret, admin bootstrap credentials, or durable Render database configuration is missing. The Render Blueprint sets `SKILLSPHERE_ENV=production` and the public site URL; add the admin and Turso secrets in the Render Environment page.
 
 For the architecture, source-file map, dependency/tool roles, workflows, and implementation methodology, see the [Project Guide](./PROJECT_GUIDE.md).
 
 ### Demo accounts
+
+These seeded accounts are for local development only. Production startup disables them; configure a separate admin account with `SKILLSPHERE_ADMIN_EMAIL` and `SKILLSPHERE_ADMIN_PASSWORD`.
 
 | Workspace | Email | Password |
 |---|---|---|
@@ -53,7 +57,7 @@ For the architecture, source-file map, dependency/tool roles, workflows, and imp
 
 - Candidate and recruiter registration, sign-in, and role-protected API access.
 - Job search by keyword, location, and job type; recruiters can post roles and see their own listings.
-- Resume uploads accept PDF, JPG, JPEG, and PNG, enforce a 10 MB limit, validate file signatures, store files outside the public web root, extract text, and retain editable parsed profile fields.
+- Resume uploads accept PDF, DOCX, JPG, JPEG, and PNG, enforce a 10 MB limit, validate file signatures/package structure, store files outside the public web root, extract text, and retain editable parsed profile fields.
 - Resume-to-job comparisons use explicit skill-name matches and missing-skill lists; the score is the matched required skills divided by all required skills.
 - Candidates can apply once to a role after uploading a resume, withdraw eligible applications, and review their application history. Applications retain the match percentage and status timeline.
 - Candidates matching at least 70% of a job's required skills are shortlisted automatically. Candidates below that threshold are not eligible for an assessment.
@@ -65,6 +69,7 @@ For the architecture, source-file map, dependency/tool roles, workflows, and imp
 - The coding room supports Python, JavaScript, Java, and C++; code execution is proxied to a separately configured Judge0 service and is disabled until one is configured.
 - Administrators can review users, job listings, applications, question banks, and assessments; disable accounts; and view this-week, last-week, or custom-range hiring and assessment analytics.
 - Switch between light and dark glass themes from the sign-in page, workspace header, or candidate assessment page; the choice is saved in the browser and shared across pages.
+- Ask the SkillSphere help chatbot how to use the portal. It answers concise, friendly questions about candidate workflows (creating profiles, uploading resumes, searching/applying for jobs, taking recruiter-issued assessments, tracking applications, and reviewing interview invitations), recruiter features (posting jobs, managing question banks, reviewing applicants, issuing assessments, and scheduling interviews), and administrator capabilities (managing users/listings and viewing platform analytics). It features quick suggested questions, full keyboard accessibility, dark theme styling, and strict privacy guardrails (it never accesses live user accounts, private applications, resumes, assessment scores, or interview links, and never asks for credentials). Configure `OPENAI_API_KEY` on the server for extended conversational answers, or rely on the built-in offline guide responses.
 
 ### Interview code execution
 
@@ -157,7 +162,7 @@ For comprehensive auditability, SkillSphere captures candidate webcam video via 
 
 1. **Client-side Recording:** The browser records video in 10-second chunks using supported codecs (`video/webm` or `video/mp4`). A pulsing red recording indicator remains visible in the camera preview.
 2. **Non-blocking Upload:** Upon test submission, timeout, or completion, the video blob is uploaded via `POST /api/assessments/{token}/recording/upload`. Test scoring and result display are non-blocking and never fail if upload is slow or interrupted.
-3. **Cloudinary Integration:** Server-side upload to Cloudinary uses authenticated signed uploads tagged by assessment ID and candidate ID. If Cloudinary credentials are not configured, the system falls back gracefully without interrupting tests.
+3. **Cloudinary Integration:** Server-side upload to Cloudinary uses authenticated signed uploads tagged by assessment ID and candidate ID. Production never reports a recording as uploaded unless Cloudinary accepted it. If recordings are optional and storage is unavailable, the recording is marked failed without blocking assessment scoring; requiring recordings without Cloudinary configuration prevents production startup.
 4. **Role Separation & Playback Security:**
    - **Recruiters** see only recording status badges (`Uploaded`, `Pending`, `Failed`) and duration, never video files or playback URLs.
    - **Administrators** can review video playback in the Admin Proctoring dashboard. Playback URLs are generated as short-lived, signed expiring URLs (`/api/admin/recordings/{id}/playback`). Every playback request is audited in `admin_recording_access_logs`.

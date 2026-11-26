@@ -9,13 +9,14 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
-from urllib.parse import urlsplit
+from typing import Any, Iterator, Literal
+from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from backend.assessment_questions import QUESTION_BANKS, detect_assessment_topic, get_questions
@@ -39,10 +40,10 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 QUESTION_BANK_IMPORT_DIR = DATA_DIR / "question_bank_imports"
 DB_PATH = DATA_DIR / "skillsphere.sqlite3"
 MAX_RESUME_BYTES = 10 * 1024 * 1024
+MAX_DOCX_XML_BYTES = 20 * 1024 * 1024
 MAX_QUESTION_BANK_PDF_BYTES = 10 * 1024 * 1024
 MAX_QUESTION_BANK_PDF_PAGES = 40
-APP_ENV = os.environ.get("SKILLSPHERE_ENV", "development").lower()
-IS_PRODUCTION = APP_ENV == "production"
+DOCX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 AUTH_COOKIE_NAME = "skillsphere_session"
 CSRF_COOKIE_NAME = "skillsphere_csrf"
 COOKIE_PATH = "/"
@@ -72,9 +73,7 @@ def runtime_secret() -> str:
     if secret and len(secret) >= 32 and secret not in {DEFAULT_SECRET, "change-me", "development-secret"}:
         return secret
     if current_is_production():
-        generated = secrets.token_urlsafe(32)
-        os.environ["SKILLSPHERE_SECRET_KEY"] = generated
-        return generated
+        return secrets.token_urlsafe(32)
     return secret or DEFAULT_SECRET
 
 
@@ -131,7 +130,19 @@ def validate_runtime_configuration() -> None:
         return
     secret = (os.environ.get("SKILLSPHERE_SECRET_KEY") or "").strip()
     if not secret or len(secret) < 32 or secret in {DEFAULT_SECRET, "change-me", "development-secret"}:
-        os.environ["SKILLSPHERE_SECRET_KEY"] = secrets.token_urlsafe(32)
+        raise RuntimeError("SKILLSPHERE_SECRET_KEY must be set to a unique value of at least 32 characters in production.")
+    if not os.environ.get("SKILLSPHERE_ADMIN_EMAIL", "").strip() or not os.environ.get("SKILLSPHERE_ADMIN_PASSWORD", ""):
+        raise RuntimeError("SKILLSPHERE_ADMIN_EMAIL and SKILLSPHERE_ADMIN_PASSWORD are required in production.")
+    if os.environ.get("RENDER", "").lower() == "true" and not turso_configured():
+        raise RuntimeError("Configure TURSO_DATABASE_URL and TURSO_AUTH_TOKEN before starting this Render deployment.")
+    proctoring_setting = os.environ.get("SKILLSPHERE_PROCTORING_REQUIRED", "true").strip().lower()
+    if proctoring_setting not in {"true", "false"}:
+        raise RuntimeError("SKILLSPHERE_PROCTORING_REQUIRED must be true or false.")
+    recording_setting = os.environ.get("SKILLSPHERE_RECORDING_REQUIRED", "true").strip().lower()
+    if recording_setting not in {"true", "false"}:
+        raise RuntimeError("SKILLSPHERE_RECORDING_REQUIRED must be true or false.")
+    if proctoring_setting == "true" and recording_setting == "true" and not cloudinary_configured():
+        raise RuntimeError("Configure Cloudinary or set SKILLSPHERE_RECORDING_REQUIRED=false before requiring recordings.")
 
 
 logger = logging.getLogger(__name__)
@@ -198,6 +209,8 @@ def recording_required() -> bool:
     if not proctoring_required():
         return False
     value = os.environ.get("SKILLSPHERE_RECORDING_REQUIRED", "true").strip().lower()
+    if value not in {"true", "false"}:
+        raise HTTPException(status_code=503, detail="SKILLSPHERE_RECORDING_REQUIRED must be true or false.")
     return value == "true"
 
 
@@ -270,7 +283,7 @@ def generate_signed_playback_url(
     expires_in_seconds: int = 3600,
 ) -> str:
     if not cloudinary_configured():
-        return f"https://res.cloudinary.com/demo/video/upload/{public_id}.mp4"
+        raise RuntimeError("Cloudinary is not configured for private recording playback.")
     import cloudinary
     import cloudinary.utils
 
@@ -329,6 +342,8 @@ def connect() -> Iterator[sqlite3.Connection]:
                 connection.sync()
             except Exception as sync_err:
                 logger.warning("Turso pre-sync notice: %s", sync_err)
+                if current_is_production():
+                    raise
             connection.row_factory = sqlite3.Row
             try:
                 yield connection
@@ -337,6 +352,8 @@ def connect() -> Iterator[sqlite3.Connection]:
                     connection.sync()
                 except Exception as sync_err:
                     logger.warning("Turso post-sync notice: %s", sync_err)
+                    if current_is_production():
+                        raise
             except Exception:
                 connection.rollback()
                 raise
@@ -344,7 +361,9 @@ def connect() -> Iterator[sqlite3.Connection]:
                 connection.close()
             return
         except Exception as err:
-            logger.error("Turso connection failed, falling back to local SQLite: %s", err)
+            logger.error("Turso connection failed: %s", err)
+            if current_is_production():
+                raise RuntimeError("Turso is unavailable; refusing to split production data into local SQLite.") from err
 
     connection = sqlite3.connect(DB_PATH, timeout=15)
     connection.row_factory = sqlite3.Row
@@ -433,7 +452,8 @@ def decode_token(token: str) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="Invalid or expired authentication token") from error
 
 
-RATE_LIMIT_BUCKETS: dict[str, list[float]] = {}
+RATE_LIMIT_BUCKETS: dict[str, tuple[int, list[float]]] = {}
+RATE_LIMIT_LOCK = threading.Lock()
 LAST_RATE_LIMIT_CLEANUP: float = 0.0
 TRUSTED_PROXIES = {
     ip.strip()
@@ -456,19 +476,26 @@ def enforce_rate_limit(scope: str, identifier: str, limit: int, window_seconds: 
     global LAST_RATE_LIMIT_CLEANUP
     key = f"{scope}:{identifier}"
     now = time.monotonic()
-    if now - LAST_RATE_LIMIT_CLEANUP > 60:
-        LAST_RATE_LIMIT_CLEANUP = now
-        stale_keys = [
-            k for k, timestamps in RATE_LIMIT_BUCKETS.items()
-            if not timestamps or (now - timestamps[-1] >= window_seconds)
-        ]
-        for k in stale_keys:
-            RATE_LIMIT_BUCKETS.pop(k, None)
-    bucket = RATE_LIMIT_BUCKETS.setdefault(key, [])
-    bucket[:] = [timestamp for timestamp in bucket if now - timestamp < window_seconds]
-    if len(bucket) >= limit:
-        raise HTTPException(status_code=429, detail="Too many attempts. Please wait a moment and try again.")
-    bucket.append(now)
+    with RATE_LIMIT_LOCK:
+        if now - LAST_RATE_LIMIT_CLEANUP > 60:
+            LAST_RATE_LIMIT_CLEANUP = now
+            stale_keys = [
+                bucket_key
+                for bucket_key, (bucket_window, timestamps) in RATE_LIMIT_BUCKETS.items()
+                if not timestamps or now - timestamps[-1] >= bucket_window
+            ]
+            for bucket_key in stale_keys:
+                RATE_LIMIT_BUCKETS.pop(bucket_key, None)
+        bucket_entry = RATE_LIMIT_BUCKETS.get(key)
+        if bucket_entry is None or bucket_entry[0] != window_seconds:
+            bucket = []
+            RATE_LIMIT_BUCKETS[key] = (window_seconds, bucket)
+        else:
+            bucket = bucket_entry[1]
+        bucket[:] = [timestamp for timestamp in bucket if now - timestamp < window_seconds]
+        if len(bucket) >= limit:
+            raise HTTPException(status_code=429, detail="Too many attempts. Please wait a moment and try again.")
+        bucket.append(now)
 
 
 def public_user(row: sqlite3.Row) -> dict[str, Any]:
@@ -634,6 +661,15 @@ class CodeRunBody(BaseModel):
     stdin: str = Field(default="", max_length=MAX_INTERVIEW_INPUT_LENGTH)
 
 
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2_000)
+
+
+class ChatbotBody(BaseModel):
+    messages: list[ChatMessage] = Field(min_length=1, max_length=12)
+
+
 class ProctoringStartBody(BaseModel):
     permission_granted: bool
 
@@ -689,6 +725,7 @@ def initialize_database() -> None:
                 candidate_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
                 filename TEXT NOT NULL,
                 storage_path TEXT NOT NULL,
+                file_content BLOB,
                 content_type TEXT NOT NULL,
                 extracted_text TEXT NOT NULL DEFAULT '',
                 parsed_profile_json TEXT NOT NULL DEFAULT '{}',
@@ -904,6 +941,18 @@ def initialize_database() -> None:
             CREATE INDEX IF NOT EXISTS interviews_candidate_id_idx ON interviews(candidate_id, starts_at);
             """
         )
+        resume_columns = {row["name"] for row in db.execute("PRAGMA table_info(resumes)")}
+        if "file_content" not in resume_columns:
+            db.execute("ALTER TABLE resumes ADD COLUMN file_content BLOB")
+        for resume_row in db.execute(
+            "SELECT id, storage_path FROM resumes WHERE file_content IS NULL OR length(file_content) = 0"
+        ).fetchall():
+            legacy_path = Path(resume_row["storage_path"]).resolve() if resume_row["storage_path"] else None
+            if legacy_path and legacy_path.is_relative_to(UPLOAD_DIR.resolve()) and legacy_path.is_file():
+                db.execute(
+                    "UPDATE resumes SET file_content = ? WHERE id = ?",
+                    (legacy_path.read_bytes(), resume_row["id"]),
+                )
         interview_sql = db.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'interviews'"
         ).fetchone()["sql"]
@@ -1107,12 +1156,30 @@ def initialize_database() -> None:
                     for question, options, correct_index, difficulty in questions
                 ],
             )
-        if IS_PRODUCTION:
-            admin_email = os.environ.get("SKILLSPHERE_ADMIN_EMAIL")
+        if current_is_production():
+            demo_emails = (
+                "candidate@skillsphere.dev",
+                "recruiter@skillsphere.dev",
+                "admin@skillsphere.dev",
+            )
+            db.execute(
+                "UPDATE users SET active = 0 WHERE email IN (?, ?, ?)",
+                demo_emails,
+            )
+            db.execute(
+                "UPDATE jobs SET status = 'Closed' WHERE recruiter_id IN "
+                "(SELECT id FROM users WHERE email = ?)",
+                ("recruiter@skillsphere.dev",),
+            )
+            admin_email = os.environ.get("SKILLSPHERE_ADMIN_EMAIL", "").strip().lower()
             admin_password = os.environ.get("SKILLSPHERE_ADMIN_PASSWORD")
-            if admin_email and admin_password and not db.execute(
-                "SELECT 1 FROM users WHERE email = ?", (admin_email,)
-            ).fetchone():
+            admin = db.execute("SELECT id FROM users WHERE email = ?", (admin_email,)).fetchone()
+            if admin:
+                db.execute(
+                    "UPDATE users SET role = 'admin', active = 1, password_hash = ? WHERE id = ?",
+                    (password_hash(admin_password), admin["id"]),
+                )
+            else:
                 db.execute(
                     "INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?, ?, ?, 'admin', ?)",
                     ("SkillSphere Admin", admin_email, password_hash(admin_password), now()),
@@ -1125,15 +1192,6 @@ def initialize_database() -> None:
             ("Jamie Rivera", "recruiter@skillsphere.dev", password_hash("Demo123!"), "recruiter", '{"company":"Northstar"}', now()),
             ("Avery Chen", "admin@skillsphere.dev", password_hash("Demo123!"), "admin", "{}", now()),
         ]
-        if os.environ.get("SKILLSPHERE_ENV", "development").lower() == "production":
-            admin_email = os.environ.get("SKILLSPHERE_ADMIN_EMAIL")
-            admin_password = os.environ.get("SKILLSPHERE_ADMIN_PASSWORD")
-            if admin_email and admin_password:
-                db.execute(
-                    "INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?, ?, ?, 'admin', ?)",
-                    ("SkillSphere Admin", admin_email, password_hash(admin_password), now()),
-                )
-            return
         db.executemany(
             "INSERT INTO users (name, email, password_hash, role, profile_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             users,
@@ -1165,9 +1223,25 @@ def public_job(row: sqlite3.Row) -> dict[str, Any]:
 def public_resume(row: sqlite3.Row) -> dict[str, Any]:
     resume = dict(row)
     resume.pop("storage_path", None)
+    resume.pop("file_content", None)
     resume.pop("extracted_text", None)
     resume["parsed_profile"] = json.loads(resume.pop("parsed_profile_json") or "{}")
     return resume
+
+
+def resume_download_response(row: sqlite3.Row) -> Response | FileResponse:
+    content = row["file_content"]
+    if content:
+        filename = Path(row["filename"] or "resume").name
+        return Response(
+            content=bytes(content),
+            media_type=row["content_type"],
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}"},
+        )
+    path = Path(row["storage_path"]).resolve()
+    if not path.is_relative_to(UPLOAD_DIR.resolve()) or not path.is_file():
+        raise HTTPException(status_code=404, detail="Resume file is unavailable")
+    return FileResponse(path, filename=row["filename"], media_type=row["content_type"])
 
 
 def public_application(row: sqlite3.Row) -> dict[str, Any]:
@@ -2188,7 +2262,36 @@ def migrate_legacy_assessments(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA foreign_keys = ON")
 
 
+def extract_docx_text(content: bytes) -> str:
+    import io
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    document_text_path = "word/document.xml"
+    word_namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            document_info = archive.getinfo(document_text_path)
+            if document_info.file_size > MAX_DOCX_XML_BYTES:
+                raise HTTPException(status_code=413, detail="This Word document contains too much text to process.")
+            document_xml = archive.read(document_info)
+        root = ET.fromstring(document_xml)
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=422, detail="This Word document is unreadable or corrupted.") from error
+
+    paragraphs = []
+    for paragraph in root.iter(f"{word_namespace}p"):
+        paragraph_text = "".join(node.text or "" for node in paragraph.iter(f"{word_namespace}t"))
+        if paragraph_text.strip():
+            paragraphs.append(paragraph_text)
+    return "\n".join(paragraphs).strip()
+
+
 def extract_resume_text(content: bytes, content_type: str) -> str:
+    if content_type == DOCX_MIME_TYPE:
+        return extract_docx_text(content)
     if content_type == "application/pdf":
         from pypdf import PdfReader
         import io
@@ -2249,6 +2352,185 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def get_chatbot_static_answer(query: str) -> str | None:
+    text = (query or "").strip().lower()
+    if not text:
+        return None
+
+    import re
+
+    # Privacy / security guardrail checks:
+    # Never claim to inspect private personal accounts, live listings, applications, resumes, scores, interview links.
+    # Never ask for or process passwords, API keys, or sensitive secrets.
+    if any(k in text for k in ["password", "secret", "api key", "private key"]):
+        return (
+            "For your security and privacy, I never ask for or accept passwords, API keys, or sensitive credentials. "
+            "Please keep your account credentials confidential."
+        )
+
+    if any(k in text for k in ["my application", "my resume", "my score", "my interview", "my account", "check my"]):
+        return (
+            "I do not have access to your personal account records, live applications, resumes, assessment scores, "
+            "or private interview links. To view your personal records, please log in to SkillSphere and check your dashboard."
+        )
+
+    # Core role & portal feature queries using word-boundary or distinct phrase checks:
+    if re.search(r"\b(candidate|candidates|job seeker|job seekers|applicant|applicants)\b", text):
+        return (
+            "As a candidate on SkillSphere, you can:\n"
+            "• Create and manage your professional profile and upload your resume.\n"
+            "• Browse and search active job listings across departments and experience levels.\n"
+            "• Apply directly for jobs through the portal.\n"
+            "• Take recruiter-issued skill assessments and view your completed submissions.\n"
+            "• Track your application statuses in real time and review interview invitations."
+        )
+
+    if re.search(r"\b(recruiter|recruiters|employer|employers|hiring manager|hiring managers)\b", text):
+        return (
+            "As a recruiter on SkillSphere, you can:\n"
+            "• Post, edit, and manage company job listings.\n"
+            "• Manage job-specific question banks for candidate screening.\n"
+            "• Review submitted candidate applications and resumes.\n"
+            "• Issue assessments to evaluate candidate technical and domain skills.\n"
+            "• Schedule and manage candidate interviews directly in your workspace."
+        )
+
+    if re.search(r"\b(admin|admins|administrator|administrators)\b", text):
+        return (
+            "Administrators on SkillSphere can:\n"
+            "• Manage all user accounts and assign roles across the platform.\n"
+            "• Oversee, approve, and manage all published job listings.\n"
+            "• View portal-wide hiring metrics, assessment scores, and platform analytics."
+        )
+
+    if "how do i apply" in text or "how to apply" in text or re.search(r"\b(apply|applying|application|applications)\b", text):
+        return (
+            "To apply for a job on SkillSphere:\n"
+            "1. Sign in or register for a candidate account.\n"
+            "2. Complete your profile and upload your current resume.\n"
+            "3. Browse the Jobs section to find positions matching your skills.\n"
+            "4. Open the job details and click 'Apply Now' to submit your application.\n"
+            "5. Track your application status from your candidate dashboard."
+        )
+
+    if re.search(r"\b(assessment|assessments|test|tests|quiz|quizzes)\b", text):
+        return (
+            "SkillSphere offers assessments to evaluate technical proficiency:\n"
+            "• Recruiters can assign specific assessments to applicants.\n"
+            "• Candidates receive invitations and complete timed, proctored questions.\n"
+            "• Scores are automatically recorded for recruiter review."
+        )
+
+    if re.search(r"\b(interview|interviews)\b", text):
+        return (
+            "SkillSphere includes built-in interview coordination:\n"
+            "• Recruiters schedule interviews for qualified candidates.\n"
+            "• Candidates receive notifications and review invitations on their dashboard.\n"
+            "• Technical interviews feature interactive collaborative coding environments."
+        )
+
+    if any(p in text for p in ["what is skillsphere", "what does this website do", "about skillsphere", "portal features", "website features"]):
+        return (
+            "SkillSphere is an all-in-one career portal connecting candidates, recruiters, and administrators:\n"
+            "• Candidates build profiles, search and apply for jobs, take assessments, and track interview invites.\n"
+            "• Recruiters post jobs, manage question banks, review candidates, assign tests, and schedule interviews.\n"
+            "• Administrators manage users and listings, and monitor hiring analytics."
+        )
+
+    return None
+
+
+@app.post("/api/chatbot")
+def chatbot(body: ChatbotBody, request: Request) -> dict[str, str]:
+    if body.messages[-1].role != "user":
+        raise HTTPException(status_code=422, detail="The last chat message must be from you.")
+
+    last_query = body.messages[-1].content.strip()
+    enforce_rate_limit("chatbot-ip", client_ip(request), limit=20, window_seconds=600)
+
+    # First check deterministic feature answers and security guardrails
+    static_reply = get_chatbot_static_answer(last_query)
+
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        if static_reply:
+            return {"reply": static_reply}
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "SkillSphere AI help is running in offline guide mode. "
+                "You can ask about what candidates, recruiters, or administrators can do, "
+                "or how to apply for jobs and take assessments."
+            ),
+        )
+
+    try:
+        try:
+            from openai import OpenAI
+        except ImportError:
+            if static_reply:
+                return {"reply": static_reply}
+            raise HTTPException(
+                status_code=503,
+                detail="OpenAI client is not installed. SkillSphere feature guidance is available for portal questions.",
+            )
+
+        client = OpenAI(api_key=api_key, timeout=30.0, max_retries=1)
+        model = os.environ.get("OPENAI_MODEL", "").strip() or "gpt-4o-mini"
+        system_instruction = (
+            "You are the SkillSphere website help assistant. SkillSphere is a comprehensive career portal:\n"
+            "- Candidates can create a profile, upload a resume, search and apply for jobs, take recruiter-issued assessments, "
+            "track applications, and review interview invitations.\n"
+            "- Recruiters can post jobs, manage question banks, review applicants, send assessments, and schedule interviews.\n"
+            "- Administrators can manage users and job listings and view hiring and assessment analytics.\n\n"
+            "Answer visitor questions in a concise, friendly, and accurate manner. Keep responses focused on explaining website "
+            "features and helping visitors navigate them.\n"
+            "CRITICAL PRIVACY AND SECURITY CONSTRAINTS:\n"
+            "- You cannot see any visitor's personal account, live job listings, applications, resumes, assessment scores, or interview links.\n"
+            "- Never claim or pretend to inspect accounts, find private records, or verify live job listings.\n"
+            "- Never ask for passwords, API keys, or sensitive personal information. If provided, advise the visitor to keep them secret.\n"
+            "- Direct visitors to sign in and check their personal candidate or recruiter dashboard for live account information."
+        )
+
+        reply = None
+        # Attempt chat completions first (standard modern OpenAI API)
+        try:
+            messages = [{"role": "system", "content": system_instruction}]
+            for msg in body.messages:
+                messages.append({"role": msg.role, "content": msg.content})
+            completion = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                max_tokens=400,
+            )
+            if completion.choices and completion.choices[0].message:
+                reply = (completion.choices[0].message.content or "").strip()
+        except Exception as chat_err:
+            logger.info("OpenAI chat.completions call did not succeed, trying responses API: %s", chat_err)
+            # Fallback to responses API if configured with newer models
+            result = client.responses.create(
+                model=model,
+                instructions=system_instruction,
+                input=[{"role": message.role, "content": message.content} for message in body.messages],
+                max_output_tokens=400,
+            )
+            reply = (result.output_text or "").strip()
+
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("SkillSphere chatbot request failed")
+        if static_reply:
+            return {"reply": static_reply}
+        raise HTTPException(status_code=502, detail="The chat assistant could not reply right now.") from error
+
+    if not reply:
+        if static_reply:
+            return {"reply": static_reply}
+        raise HTTPException(status_code=502, detail="The chat assistant returned an empty reply.")
+    return {"reply": reply}
+
+
 @app.get("/api/auth/csrf")
 def csrf() -> dict[str, str]:
     token = generate_csrf_token()
@@ -2273,7 +2555,12 @@ def register(request: Request, body: RegisterBody) -> dict[str, Any]:
     role = body.role.lower()
     if role not in {"candidate", "recruiter"}:
         raise HTTPException(status_code=422, detail="Choose a job seeker or recruiter account")
-    enforce_rate_limit("register-ip", client_ip(request), limit=200, window_seconds=60)
+    enforce_rate_limit(
+        "register-ip",
+        client_ip(request),
+        limit=30 if current_is_production() else 200,
+        window_seconds=3600 if current_is_production() else 60,
+    )
     try:
         with connect() as db:
             cursor = db.execute(
@@ -2298,8 +2585,18 @@ def register(request: Request, body: RegisterBody) -> dict[str, Any]:
 @app.post("/api/auth/login")
 def login(request: Request, body: LoginBody) -> dict[str, Any]:
     email = body.email.lower().strip()
-    enforce_rate_limit("login-ip", client_ip(request), limit=200, window_seconds=60)
-    enforce_rate_limit("login-email", email, limit=200, window_seconds=60)
+    enforce_rate_limit(
+        "login-ip",
+        client_ip(request),
+        limit=30 if current_is_production() else 200,
+        window_seconds=300 if current_is_production() else 60,
+    )
+    enforce_rate_limit(
+        "login-email",
+        email,
+        limit=8 if current_is_production() else 200,
+        window_seconds=900 if current_is_production() else 60,
+    )
     with connect() as db:
         row = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
     if not row or not row["active"] or not check_password(body.password, row["password_hash"]):
@@ -4219,14 +4516,18 @@ def upload_assessment_recording(
                 "/",
             )
     else:
-        upload_result = {
-            "public_id": public_id,
-            "asset_id": f"mock_asset_{assessment['id']}",
-            "resource_type": "video",
-            "secure_url": "",
-            "duration": duration_seconds or 0,
-            "format": content_format,
-        }
+        if current_is_production():
+            upload_error = "Video storage is not configured. The recording was not saved."
+            logger.error("Assessment recording upload skipped because Cloudinary is not configured.")
+        else:
+            upload_result = {
+                "public_id": public_id,
+                "asset_id": f"mock_asset_{assessment['id']}",
+                "resource_type": "video",
+                "secure_url": "",
+                "duration": duration_seconds or 0,
+                "format": content_format,
+            }
 
     with connect() as db:
         existing = db.execute(
@@ -4393,6 +4694,9 @@ def get_recording_playback(
             )
         elif recording["secure_url"]:
             playback_url = recording["secure_url"]
+
+        if current_is_production() and not playback_url:
+            raise HTTPException(status_code=503, detail="A playable recording is not available for this assessment.")
 
         return {
             "recording_id": recording["id"],
@@ -4713,20 +5017,17 @@ def submit_assessment(token: str, body: AssessmentSubmissionBody) -> dict[str, A
 def download_application_resume(
     application_id: int,
     user: dict[str, Any] = Depends(require_role("recruiter", "admin")),
-) -> FileResponse:
+) -> Response:
     with connect() as db:
         row = db.execute(
-            """SELECT r.storage_path, r.filename, r.content_type FROM applications a
+            """SELECT r.storage_path, r.file_content, r.filename, r.content_type FROM applications a
             JOIN jobs j ON j.id = a.job_id JOIN resumes r ON r.id = a.resume_id
             WHERE a.id = ? AND (? = 'admin' OR j.recruiter_id = ?)""",
             (application_id, user["role"], user["id"]),
         ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Resume not found for your job listings")
-    path = Path(row["storage_path"]).resolve()
-    if not path.is_relative_to(UPLOAD_DIR.resolve()) or not path.is_file():
-        raise HTTPException(status_code=404, detail="Resume file is unavailable")
-    return FileResponse(path, filename=row["filename"], media_type=row["content_type"])
+    return resume_download_response(row)
 
 
 @app.post("/api/resume/upload", status_code=201)
@@ -4741,24 +5042,31 @@ async def upload_resume(
         raise HTTPException(status_code=413, detail="Resume must be 10 MB or smaller")
     name = Path(file.filename or "resume").name
     suffix = Path(name).suffix.lower()
-    mime_by_suffix = {".pdf": "application/pdf", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
+    mime_by_suffix = {
+        ".pdf": "application/pdf",
+        ".docx": DOCX_MIME_TYPE,
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+    }
     expected_type = mime_by_suffix.get(suffix)
     if not expected_type:
-        raise HTTPException(status_code=415, detail="Use a PDF, JPG, JPEG, or PNG resume")
+        raise HTTPException(status_code=415, detail="Use a PDF, DOCX, JPG, JPEG, or PNG resume")
     if expected_type == "application/pdf" and not content.startswith(b"%PDF-"):
         raise HTTPException(status_code=415, detail="This file does not contain a valid PDF")
+    if expected_type == DOCX_MIME_TYPE and not content.startswith(b"PK\x03\x04"):
+        raise HTTPException(status_code=415, detail="This file does not contain a valid Word document")
     if expected_type == "image/jpeg" and not content.startswith(b"\xff\xd8\xff"):
         raise HTTPException(status_code=415, detail="This file does not contain a valid JPEG image")
     if expected_type == "image/png" and not content.startswith(b"\x89PNG\r\n\x1a\n"):
         raise HTTPException(status_code=415, detail="This file does not contain a valid PNG image")
-    storage_path = UPLOAD_DIR / f"{uuid.uuid4().hex}{suffix}"
     status = "completed"
     processing_error = ""
     try:
         text = await run_in_threadpool(extract_resume_text, content, expected_type)
         if not text:
             status = "needs_review"
-            processing_error = "No readable text was found. Try a clearer, text-based PDF or image."
+            processing_error = "No readable text was found. Try a clearer PDF, DOCX, or image."
     except HTTPException:
         raise
     except Exception as error:
@@ -4770,30 +5078,29 @@ async def upload_resume(
             processing_error = f"Resume uploaded, but text could not be extracted: {error.__class__.__name__}. Try a text-based PDF."
         else:
             processing_error = f"Resume uploaded, but text could not be extracted: {error.__class__.__name__}. Try a clearer image."
-    storage_path.write_bytes(content)
     profile = detect_profile(text)
     try:
         with connect() as db:
             old = db.execute("SELECT storage_path FROM resumes WHERE candidate_id = ?", (user["id"],)).fetchone()
-            cursor = db.execute(
+            db.execute(
                 """INSERT INTO resumes
-                (candidate_id, filename, storage_path, content_type, extracted_text, parsed_profile_json, processing_status, processing_error, uploaded_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (candidate_id, filename, storage_path, file_content, content_type, extracted_text, parsed_profile_json, processing_status, processing_error, uploaded_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(candidate_id) DO UPDATE SET
-                filename = excluded.filename, storage_path = excluded.storage_path, content_type = excluded.content_type,
+                filename = excluded.filename, storage_path = excluded.storage_path, file_content = excluded.file_content, content_type = excluded.content_type,
                 extracted_text = excluded.extracted_text, parsed_profile_json = excluded.parsed_profile_json,
                 processing_status = excluded.processing_status, processing_error = excluded.processing_error,
                 uploaded_at = excluded.uploaded_at""",
-                (user["id"], name, str(storage_path), expected_type, text, json.dumps(profile), status, processing_error, now()),
+                (user["id"], name, "", content, expected_type, text, json.dumps(profile), status, processing_error, now()),
             )
             row = db.execute("SELECT * FROM resumes WHERE candidate_id = ?", (user["id"],)).fetchone()
-        if old:
-            old_path = Path(old["storage_path"])
-            if old_path != storage_path and old_path.is_file():
-                old_path.unlink()
-    except Exception:
-        storage_path.unlink(missing_ok=True)
-        raise
+        if old and old["storage_path"]:
+            old_path = Path(old["storage_path"]).resolve()
+            if old_path.is_relative_to(UPLOAD_DIR.resolve()) and old_path.is_file():
+                try:
+                    old_path.unlink()
+                except OSError:
+                    logger.warning("Could not remove replaced local resume file: %s", old_path)
     finally:
         await file.close()
     return public_resume(row)
@@ -4818,15 +5125,12 @@ def resume_profile(user: dict[str, Any] = Depends(require_role("candidate"))) ->
 
 
 @app.get("/api/resume/download")
-def download_resume(user: dict[str, Any] = Depends(require_role("candidate"))) -> FileResponse:
+def download_resume(user: dict[str, Any] = Depends(require_role("candidate"))) -> Response:
     with connect() as db:
         row = db.execute("SELECT * FROM resumes WHERE candidate_id = ?", (user["id"],)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="No resume found")
-    path = Path(row["storage_path"]).resolve()
-    if not path.is_relative_to(UPLOAD_DIR.resolve()) or not path.is_file():
-        raise HTTPException(status_code=404, detail="Resume file is unavailable")
-    return FileResponse(path, filename=row["filename"], media_type=row["content_type"])
+    return resume_download_response(row)
 
 
 @app.get("/api/matches/{job_id}")

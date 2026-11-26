@@ -2088,6 +2088,76 @@ Answer: B
                 updated_rec = db.execute("SELECT recording_status FROM assessment_recordings WHERE id = ?", (rec_id,)).fetchone()
                 self.assertEqual(updated_rec["recording_status"], "Expired")
 
+    def test_chatbot_suggested_questions_return_helpful_answers(self):
+        # Even without OPENAI_API_KEY, the portal chatbot answers suggested questions with clear helpful guides
+        with patch.dict("os.environ", {"OPENAI_API_KEY": ""}):
+            # Candidate question
+            res_cand = self.client.post("/api/chatbot", json={
+                "messages": [{"role": "user", "content": "What can candidates do?"}]
+            })
+            self.assertEqual(res_cand.status_code, 200)
+            self.assertIn("profile", res_cand.json()["reply"].lower())
+            self.assertIn("apply", res_cand.json()["reply"].lower())
+            self.assertIn("assessment", res_cand.json()["reply"].lower())
+
+            # Recruiter question
+            res_rec = self.client.post("/api/chatbot", json={
+                "messages": [{"role": "user", "content": "What can recruiters do?"}]
+            })
+            self.assertEqual(res_rec.status_code, 200)
+            self.assertIn("post", res_rec.json()["reply"].lower())
+            self.assertIn("question bank", res_rec.json()["reply"].lower())
+
+            # Administrator question
+            res_adm = self.client.post("/api/chatbot", json={
+                "messages": [{"role": "user", "content": "What can administrators do?"}]
+            })
+            self.assertEqual(res_adm.status_code, 200)
+            self.assertIn("manage", res_adm.json()["reply"].lower())
+            self.assertIn("analytics", res_adm.json()["reply"].lower())
+
+            # Job application guidance
+            res_app = self.client.post("/api/chatbot", json={
+                "messages": [{"role": "user", "content": "How do I apply for a job?"}]
+            })
+            self.assertEqual(res_app.status_code, 200)
+            self.assertIn("apply", res_app.json()["reply"].lower())
+
+    def test_chatbot_privacy_and_security_guardrails(self):
+        with patch.dict("os.environ", {"OPENAI_API_KEY": ""}):
+            # Assistant never asks for or accepts sensitive secrets or passwords
+            res_pwd = self.client.post("/api/chatbot", json={
+                "messages": [{"role": "user", "content": "Here is my password: secret123"}]
+            })
+            self.assertEqual(res_pwd.status_code, 200)
+            self.assertIn("never ask for", res_pwd.json()["reply"].lower())
+
+            # Assistant refuses to claim it can inspect personal account records
+            res_priv = self.client.post("/api/chatbot", json={
+                "messages": [{"role": "user", "content": "Can you check my application status and resume?"}]
+            })
+            self.assertEqual(res_priv.status_code, 200)
+            self.assertIn("do not have access to your personal account records", res_priv.json()["reply"].lower())
+
+    def test_chatbot_validation_and_unconfigured_error(self):
+        # Last message must be from user
+        res_invalid_role = self.client.post("/api/chatbot", json={
+            "messages": [{"role": "assistant", "content": "Hello"}]
+        })
+        self.assertEqual(res_invalid_role.status_code, 422)
+
+        # Empty messages list is rejected
+        res_empty = self.client.post("/api/chatbot", json={"messages": []})
+        self.assertEqual(res_empty.status_code, 422)
+
+        # When unconfigured and query is unrecognized, returns clear helpful 503 explanation
+        with patch.dict("os.environ", {"OPENAI_API_KEY": ""}):
+            res_unknown = self.client.post("/api/chatbot", json={
+                "messages": [{"role": "user", "content": "Tell me a random poem about quantum physics"}]
+            })
+            self.assertEqual(res_unknown.status_code, 503)
+            self.assertIn("SkillSphere AI help is running in offline guide mode", res_unknown.json()["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

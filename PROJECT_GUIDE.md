@@ -37,7 +37,7 @@ data; the frontend is plain HTML, CSS, and JavaScript.
 | `frontend/theme.js` | Shared light/dark preference initialization and persistence for both frontend pages. |
 | `requirements.txt` | Python runtime and test dependencies. |
 | `README.md` | User-facing features, configuration, local setup, and test instructions. |
-| `data/` | Runtime SQLite database and private uploaded files. This is application data, not source code; do not commit real candidate data or uploads. |
+| `data/` | Runtime SQLite database, private question-bank import files, and other local application data. Resume binaries are stored in the database with their resume records. This is application data, not source code; do not commit real candidate data or uploads. |
 
 The frontend has no npm package manifest or JavaScript build step. The browser
 loads the source HTML, CSS, and JavaScript files directly.
@@ -78,9 +78,10 @@ tool configured in this repository.
    `backend/main.py`.
 4. The backend returns JSON. The frontend renders the result and presents
    explicit errors or success notifications.
-5. Uploaded resumes and imported PDFs are stored under the configured data
-   directory, not as publicly served frontend assets. Their metadata and
-   workflow records are stored in SQLite.
+5. Resume binaries and their metadata are stored together in the database.
+   Imported question-bank PDFs are stored under the configured data directory.
+   Private files are served only through authorized API routes, not as public
+   frontend assets.
 
 `backend/main.py` is intentionally the main integration point for this
 small-project architecture. Keep changes localized to a feature's existing
